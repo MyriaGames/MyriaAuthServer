@@ -70,6 +70,8 @@ button:disabled{opacity:.5}#msg{margin-top:1rem;font-size:.9rem;min-height:1.2em
 <div id="msg" role="status"></div>
 </main>
 <script nonce="{{nonce}}">
+// API paths are RELATIVE to this page: behind the reverse proxy it lives at /auth/reset-password,
+// so a root-absolute '/api/...' would miss the /auth prefix and hit the website (404).
 const token = new URLSearchParams(location.hash.slice(1)).get('token');
 if (token) history.replaceState(null, '', location.pathname);
 const f = document.getElementById('f'), msg = document.getElementById('msg');
@@ -93,10 +95,10 @@ f.addEventListener('submit', async e => {
     let r;
     if (token) {
       const p1 = f.p1.value; if (p1 !== f.p2.value) { say('Passwords do not match.'); return; }
-      r = await fetch('/api/auth/password-reset/confirm', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token, newPassword: p1 }) });
+      r = await fetch('api/auth/password-reset/confirm', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token, newPassword: p1 }) });
       if (r.ok) { f.hidden = true; say('Password changed. You can now log in with the new password.', true); return; }
     } else {
-      r = await fetch('/api/auth/password-reset/request', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ username: f.u.value.trim(), email: f.e.value.trim() }) });
+      r = await fetch('api/auth/password-reset/request', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ username: f.u.value.trim(), email: f.e.value.trim() }) });
       if (r.ok) { f.hidden = true; say('Request sent. An administrator will get back to you by email.', true); return; }
     }
     const body = await r.json().catch(() => ({}));
