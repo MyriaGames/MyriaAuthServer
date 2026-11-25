@@ -8,8 +8,10 @@ namespace Myria.Server.Auth.Filters
 {
     // Same two independent gates AuthController.AdminResetPassword uses, as a reusable filter for
     // the whole operator API: the caller must be on loopback (this service is bound to 0.0.0.0, so
-    // that isn't automatic) AND present the shared Admin:InternalSecret. Never trusts
-    // X-Forwarded-For - see the reverse-proxy warning in Program.cs.
+    // that isn't automatic) AND present the shared Admin:InternalSecret. Behind a same-host
+    // reverse proxy, RemoteIpAddress is the real visitor's IP (resolved by the ForwardedHeaders
+    // middleware, which only trusts X-Forwarded-For from loopback/configured proxies - see
+    // Program.cs), so proxied internet clients never count as "on this machine".
     [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
     public sealed class InternalAdminOnlyAttribute : Attribute, IAuthorizationFilter
     {

@@ -1,5 +1,7 @@
+using System.Net;
 using System.Text;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi.Models;
@@ -88,18 +90,17 @@ builder.Services.AddHttpClient();
 // coarse first line of defense, not a substitute for proper account lockout — it just
 // stops naive automated hammering of the auth endpoints.
 //
-// ⚠️ Deployment note: this keys off ctx.Connection.RemoteIpAddress, the real TCP peer (this
-// service never trusts X-Forwarded-For - there's no app.UseForwardedHeaders() call anywhere
-// in this project). That's deliberate: trusting that header from an untrusted client would let
-// anyone spoof any IP. But it means if you put a reverse proxy (nginx, Caddy, IIS ARR, ...) on
-// THE SAME HOST in front of Kestrel, every request arrives from 127.0.0.1 as far as this code
-// is concerned - collapsing this 5/min-per-IP limit into one 5/min budget for your entire
-// userbase, AND collapsing AuthController's admin-endpoint loopback-only check (see its
-// RemoteIpAddress check) to nothing, since every client - proxied or not - now looks local. If
-// you do put a reverse proxy in front of this service, either terminate TLS at Kestrel directly
-// (this service can do that itself - see the HTTPS cert check above) instead, or configure
-// ForwardedHeadersOptions with an explicit KnownProxies/KnownNetworks allowlist rather than
-// trusting X-Forwarded-For from anyone.
+// Reverse proxies: this keys off ctx.Connection.RemoteIpAddress. Behind a reverse proxy on the
+// same host (e.g. Caddy serving this service under https://<host>/auth), the TCP peer is always
+// 127.0.0.1 - which would collapse this 5/min-per-IP limit into one budget for the whole
+// userbase AND make every client pass the admin endpoints' loopback-only check. The
+// ForwardedHeaders middleware registered below prevents that: X-Forwarded-For is honored ONLY
+// when the TCP peer is loopback (ForwardedHeadersOptions' built-in default) or an IP listed
+// under ForwardedHeaders:TrustedProxies, so RemoteIpAddress becomes the real visitor's IP for
+// proxied requests. A client connecting directly can't spoof it - its header is ignored because
+// it isn't a trusted proxy. The proxy itself must overwrite (not append to) any X-Forwarded-For
+// the client sent; Caddy does this by default for clients that aren't its trusted_proxies.
+// Same setup as Myria.Server.Realm's Program.cs.
 builder.Services.AddRateLimiter(opt =>
 {
     opt.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -112,6 +113,19 @@ builder.Services.AddRateLimiter(opt =>
             QueueLimit = 0
         }));
 });
+
+// Loopback is trusted by default (ForwardedHeadersOptions' built-in KnownNetworks/KnownProxies),
+// which covers a reverse proxy on the same host. For a proxy on a different host, add its IP
+// under ForwardedHeaders:TrustedProxies - otherwise its X-Forwarded-For header is ignored.
+var forwardedHeadersOptions = new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor
+};
+foreach (var proxy in builder.Configuration.GetSection("ForwardedHeaders:TrustedProxies").Get<string[]>() ?? [])
+{
+    if (IPAddress.TryParse(proxy, out var proxyIp))
+        forwardedHeadersOptions.KnownProxies.Add(proxyIp);
+}
 
 // No AddAuthentication/AddJwtBearer here — this service only issues tokens (register/login
 // are anonymous endpoints). JWT validation happens on each realm MyriaServer instance, which
@@ -195,6 +209,9 @@ if (app.Environment.IsDevelopment())
 // No app.UseHttpsRedirection() here: Production is now HTTPS-only at the Kestrel level (see
 // the guard above) — there's no plain-HTTP endpoint left to redirect away from. Development
 // keeps its plain Http endpoint from appsettings.json for local-loopback convenience.
+// Must run before UseRateLimiter and the controllers' loopback checks, which all read
+// Connection.RemoteIpAddress - see the reverse-proxy note above the rate limiter.
+app.UseForwardedHeaders(forwardedHeadersOptions);
 app.UseRateLimiter();
 app.MapControllers();
 
