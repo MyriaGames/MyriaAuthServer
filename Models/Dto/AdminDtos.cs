@@ -7,7 +7,7 @@ namespace Myria.Server.Auth.Models.Dto
     /// <summary>Status is Pending, Issued, Expired, Used or Dismissed (Expired is derived, not stored).</summary>
     public record PasswordResetDto(
         int Id, string Username, DateTime RequestedAt, string Status,
-        DateTime? IssuedAt, DateTime? ExpiresAt, DateTime? UsedAt);
+        DateTime? IssuedAt, DateTime? ExpiresAt, DateTime? UsedAt, string? ContactEmail);
 
     public record IssuedResetLink(int RequestId, string Username, string Url, DateTime ExpiresAt);
 
@@ -26,6 +26,10 @@ namespace Myria.Server.Auth.Models.Dto
     {
         [Required, MaxLength(50)]
         public string Username { get; set; } = string.Empty;
+
+        // Contact address for the operator - stored on the reset request only, never on the account.
+        [Required, EmailAddress, MaxLength(254)]
+        public string Email { get; set; } = string.Empty;
     }
 
     public class PasswordResetConfirmDto

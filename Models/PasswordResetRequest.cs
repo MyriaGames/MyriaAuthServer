@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace Myria.Server.Auth.Models
 {
     public enum PasswordResetStatus
@@ -31,5 +33,12 @@ namespace Myria.Server.Auth.Models
         public DateTime? IssuedAt { get; set; }
         public DateTime? ExpiresAt { get; set; }
         public DateTime? UsedAt { get; set; }
+
+        // Where the operator can reach the person who asked. Entered on the "forgot password"
+        // form and kept ONLY here, never on the account (no email is linked to a User). Cleared as
+        // soon as the request is used or dismissed; open requests are auto-dismissed after
+        // AuthService.OpenResetRequestRetentionDays (see PurgeStaleResetRequestsAsync).
+        [MaxLength(254)]
+        public string? ContactEmail { get; set; }
     }
 }

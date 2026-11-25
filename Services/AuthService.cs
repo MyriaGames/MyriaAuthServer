@@ -153,16 +153,57 @@ namespace Myria.Server.Auth.Services
         // Public entry point. Always looks identical from the outside whether or not the username
         // exists (the controller answers 202 either way) - this only records a Pending request for
         // a real account, at most one at a time so it can't be used to flood the operator's queue.
-        public async Task RequestPasswordResetAsync(string username)
+        // The contact email is only stored on the request (for the operator to reply to), never on
+        // the account. A second ask while one is pending does not replace the first email - the
+        // operator verifies the person anyway, and it keeps strangers from overwriting it.
+        public async Task RequestPasswordResetAsync(string username, string? contactEmail = null)
         {
+            await PurgeStaleResetRequestsAsync();
+
             var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
             if (user is null) return;
 
-            if (await db.PasswordResetRequests.AnyAsync(r =>
-                    r.UserId == user.Id && r.Status == PasswordResetStatus.Pending))
+            var email = string.IsNullOrWhiteSpace(contactEmail) ? null : contactEmail.Trim();
+            var pending = await db.PasswordResetRequests.FirstOrDefaultAsync(r =>
+                r.UserId == user.Id && r.Status == PasswordResetStatus.Pending);
+            if (pending is not null)
+            {
+                if (pending.ContactEmail is null && email is not null)
+                {
+                    pending.ContactEmail = email;
+                    await db.SaveChangesAsync();
+                }
                 return;
+            }
 
-            db.PasswordResetRequests.Add(new PasswordResetRequest { UserId = user.Id });
+            db.PasswordResetRequests.Add(new PasswordResetRequest { UserId = user.Id, ContactEmail = email });
+            await db.SaveChangesAsync();
+        }
+
+        // Data minimisation for the contact emails: requests nobody finished within this many days
+        // are dismissed and their email deleted (the privacy policy promises this limit).
+        public const int OpenResetRequestRetentionDays = 30;
+
+        public async Task PurgeStaleResetRequestsAsync()
+        {
+            var cutoff = DateTime.UtcNow.AddDays(-OpenResetRequestRetentionDays);
+            var stale = await db.PasswordResetRequests
+                .Where(r => ((r.Status == PasswordResetStatus.Pending || r.Status == PasswordResetStatus.Issued) &&
+                             (r.IssuedAt ?? r.RequestedAt) < cutoff) ||
+                            ((r.Status == PasswordResetStatus.Used || r.Status == PasswordResetStatus.Dismissed) &&
+                             r.ContactEmail != null))
+                .ToListAsync();
+            if (stale.Count == 0) return;
+
+            foreach (var r in stale)
+            {
+                if (r.Status is PasswordResetStatus.Pending or PasswordResetStatus.Issued)
+                {
+                    r.Status = PasswordResetStatus.Dismissed;
+                    r.TokenHash = null;
+                }
+                r.ContactEmail = null;
+            }
             await db.SaveChangesAsync();
         }
 
@@ -216,7 +257,11 @@ namespace Myria.Server.Auth.Services
                 .Where(r => r.UserId == request.UserId && r.Id != request.Id && r.Status == PasswordResetStatus.Issued)
                 .ToListAsync();
             foreach (var o in others)
+            {
                 o.Status = PasswordResetStatus.Dismissed;
+                o.TokenHash = null;
+                o.ContactEmail = null;
+            }
 
             var now = DateTime.UtcNow;
             request.TokenHash = HashToken(token);
@@ -241,6 +286,7 @@ namespace Myria.Server.Auth.Services
 
             request.Status = PasswordResetStatus.Dismissed;
             request.TokenHash = null;
+            request.ContactEmail = null;
             await db.SaveChangesAsync();
             return AccountUpdateResult.Success;
         }
@@ -261,6 +307,7 @@ namespace Myria.Server.Auth.Services
             request.Status = PasswordResetStatus.Used;
             request.UsedAt = now;
             request.TokenHash = null;
+            request.ContactEmail = null;
 
             var open = await db.PasswordResetRequests
                 .Where(r => r.UserId == request.UserId && r.Id != request.Id &&
@@ -270,6 +317,7 @@ namespace Myria.Server.Auth.Services
             {
                 o.Status = PasswordResetStatus.Dismissed;
                 o.TokenHash = null;
+                o.ContactEmail = null;
             }
 
             await db.SaveChangesAsync();
@@ -325,6 +373,7 @@ namespace Myria.Server.Auth.Services
 
         public async Task<List<PasswordResetDto>> AdminListResetRequestsAsync(bool openOnly)
         {
+            await PurgeStaleResetRequestsAsync();
             var now = DateTime.UtcNow;
             var query = db.PasswordResetRequests.AsQueryable();
             if (openOnly)
@@ -332,13 +381,13 @@ namespace Myria.Server.Auth.Services
                                          (r.Status == PasswordResetStatus.Issued && r.ExpiresAt > now));
 
             var rows = await query.OrderByDescending(r => r.RequestedAt).Take(200)
-                .Select(r => new { r.Id, r.User.Username, r.RequestedAt, r.Status, r.IssuedAt, r.ExpiresAt, r.UsedAt })
+                .Select(r => new { r.Id, r.User.Username, r.RequestedAt, r.Status, r.IssuedAt, r.ExpiresAt, r.UsedAt, r.ContactEmail })
                 .ToListAsync();
 
             return rows.Select(r => new PasswordResetDto(
                 r.Id, r.Username, r.RequestedAt,
                 r.Status == PasswordResetStatus.Issued && r.ExpiresAt <= now ? "Expired" : r.Status.ToString(),
-                r.IssuedAt, r.ExpiresAt, r.UsedAt)).ToList();
+                r.IssuedAt, r.ExpiresAt, r.UsedAt, r.ContactEmail)).ToList();
         }
 
         // Operator-only rescue path for someone who's genuinely locked out: there's no email on

@@ -7,8 +7,9 @@ using Myria.Server.Auth.Services;
 namespace Myria.Server.Auth.Controllers
 {
     // Public, unauthenticated side of the password-reset flow. There is no email service, so
-    // "request" only queues the ask for the operator (admin site), who verifies the person and
-    // sends them the one-time link by hand; the link leads to the page below.
+    // "request" only queues the ask (with the contact email the person entered) for the operator
+    // (admin site), who verifies the person and emails them the one-time link by hand; the link
+    // leads to the page below. The website's account page (/account) offers the same request form.
     [ApiController]
     [EnableRateLimiting("auth")]
     public class PasswordResetController(AuthService auth) : ControllerBase
@@ -18,7 +19,7 @@ namespace Myria.Server.Auth.Controllers
         [ProducesResponseType(StatusCodes.Status202Accepted)]
         public async Task<IActionResult> RequestReset(PasswordResetRequestDto req)
         {
-            await auth.RequestPasswordResetAsync(req.Username.Trim());
+            await auth.RequestPasswordResetAsync(req.Username.Trim(), req.Email);
             return Accepted(new { message = "If that account exists, the administrators have been notified." });
         }
 
@@ -80,8 +81,10 @@ if (token) {
 } else {
   document.getElementById('title').textContent = 'Forgot your password?';
   f.innerHTML = '<label for="u">Account username</label><input id="u" maxlength="50" required>'
+    + '<label for="e">Your email address</label><input id="e" type="email" maxlength="254" required>'
     + '<button>Request a reset</button>'
-    + '<p style="font-size:.85rem;opacity:.8">An administrator will verify it is you and send you a one-time link.</p>';
+    + '<p style="font-size:.85rem;opacity:.8">An administrator will verify it is you and email you a one-time link. '
+    + 'The address is only stored with this request, not on your account, and is deleted once it is closed (at the latest after 30 days).</p>';
 }
 f.addEventListener('submit', async e => {
   e.preventDefault();
@@ -93,8 +96,8 @@ f.addEventListener('submit', async e => {
       r = await fetch('/api/auth/password-reset/confirm', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token, newPassword: p1 }) });
       if (r.ok) { f.hidden = true; say('Password changed. You can now log in with the new password.', true); return; }
     } else {
-      r = await fetch('/api/auth/password-reset/request', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ username: f.u.value.trim() }) });
-      if (r.ok) { f.hidden = true; say('Request sent. Contact an administrator so they can verify you.', true); return; }
+      r = await fetch('/api/auth/password-reset/request', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ username: f.u.value.trim(), email: f.e.value.trim() }) });
+      if (r.ok) { f.hidden = true; say('Request sent. An administrator will get back to you by email.', true); return; }
     }
     const body = await r.json().catch(() => ({}));
     say(r.status === 429 ? 'Too many attempts - wait a minute and try again.' : (body.message || 'Something went wrong (' + r.status + ').'));
