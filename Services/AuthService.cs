@@ -180,6 +180,10 @@ namespace Myria.Server.Auth.Services
             user.PasswordHash = HashPassword(req.NewPassword);
             user.MustChangePassword = false;
             await db.SaveChangesAsync();
+
+            // Sessions opened with the old password end; the token returned below is issued after the
+            // cut-off, so the caller's own new session keeps working.
+            await RevokeSessionsOnEveryRealmAsync(user.Username, DateTime.UtcNow);
             return (AccountUpdateResult.Success, BuildToken(user));
         }
 
@@ -356,6 +360,7 @@ namespace Myria.Server.Auth.Services
             }
 
             await db.SaveChangesAsync();
+            await RevokeSessionsOnEveryRealmAsync(request.User.Username, now);
             return AccountUpdateResult.Success;
         }
 
@@ -403,6 +408,11 @@ namespace Myria.Server.Auth.Services
 
             user.MustChangePassword = required;
             await db.SaveChangesAsync();
+
+            // An operator forces a change when the password is suspected known to someone else - so
+            // whoever is logged in with it is thrown out too, not just kept from logging in again.
+            if (required)
+                await RevokeSessionsOnEveryRealmAsync(user.Username, DateTime.UtcNow);
             return AccountUpdateResult.Success;
         }
 
@@ -438,8 +448,24 @@ namespace Myria.Server.Auth.Services
             if (user is null)
                 return AccountUpdateResult.NotFound;
 
+            // The operator chose (and knows, and sent somewhere) this password - so it is temporary
+            // in fact, not just in name: the next login must replace it (security review 2026-11-25,
+            // A07 F4). Open reset requests are settled by this, and old sessions end (A07 F1).
             user.PasswordHash = HashPassword(newPassword);
+            user.MustChangePassword = true;
+            var open = await db.PasswordResetRequests
+                .Where(r => r.UserId == user.Id &&
+                            (r.Status == PasswordResetStatus.Pending || r.Status == PasswordResetStatus.Issued))
+                .ToListAsync();
+            foreach (var r in open)
+            {
+                r.Status = PasswordResetStatus.Dismissed;
+                r.TokenHash = null;
+                r.ContactEmail = null;
+            }
             await db.SaveChangesAsync();
+
+            await RevokeSessionsOnEveryRealmAsync(user.Username, DateTime.UtcNow);
             return AccountUpdateResult.Success;
         }
 
@@ -451,40 +477,71 @@ namespace Myria.Server.Auth.Services
         // trailing slash) - see RealmDefinition.AdminUrl.
         private async Task<bool> CallOnEveryRealmAsync(Func<string, HttpRequestMessage> buildRequest)
         {
-            var realms = config.GetSection("Realms").Get<List<RealmDefinition>>() ?? [];
             var client = httpClientFactory.CreateClient();
-
-            foreach (var realm in realms)
+            foreach (var realm in ConfiguredRealms)
             {
-                var adminUrl = realm.AdminUrl;
-
-                // Plain-HTTP realms are allowed (see Program.cs's startup banner for the
-                // operator-facing warning), but every single call still needs to be visible in
-                // the logs, not just once at boot — this is the exact moment the internal secret
-                // actually goes out over the network in the clear.
-                if (RealmDefinition.IsInsecure(adminUrl))
-                {
-                    logger.LogWarning(
-                        "Sending Admin:InternalSecret to realm '{RealmName}' ({RealmUrl}) over plain HTTP.",
-                        realm.Name, adminUrl);
-                }
-
-                var request = buildRequest(adminUrl);
-                request.Headers.Add("X-Internal-Secret", InternalSecret);
-
-                try
-                {
-                    var response = await client.SendAsync(request);
-                    if (!response.IsSuccessStatusCode)
-                        return false;
-                }
-                catch (Exception)
-                {
+                if (!await SendToRealmAsync(client, realm, buildRequest))
                     return false;
-                }
+            }
+            return true;
+        }
+
+        private List<RealmDefinition> ConfiguredRealms =>
+            config.GetSection("Realms").Get<List<RealmDefinition>>() ?? [];
+
+        // One operator call to one realm; true = the realm answered with a success status.
+        private async Task<bool> SendToRealmAsync(HttpClient client, RealmDefinition realm,
+            Func<string, HttpRequestMessage> buildRequest)
+        {
+            var adminUrl = realm.AdminUrl;
+
+            // Plain-HTTP realms are allowed (see Program.cs's startup banner for the
+            // operator-facing warning), but every single call still needs to be visible in
+            // the logs, not just once at boot — this is the exact moment the internal secret
+            // actually goes out over the network in the clear.
+            if (RealmDefinition.IsInsecure(adminUrl))
+            {
+                logger.LogWarning(
+                    "Sending Admin:InternalSecret to realm '{RealmName}' ({RealmUrl}) over plain HTTP.",
+                    realm.Name, adminUrl);
             }
 
-            return true;
+            var request = buildRequest(adminUrl);
+            request.Headers.Add("X-Internal-Secret", InternalSecret);
+
+            try
+            {
+                var response = await client.SendAsync(request);
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // Ends the account's existing sessions on every realm: tokens issued before validAfter stop
+        // working and the live game connection is dropped (security review 2026-11-25, A07 F1).
+        // Called after the password changed. Best effort, deliberately: unlike deletion, refusing the
+        // password change because a realm is down would only help whoever knows the old password. A
+        // realm that missed it is logged loudly; its old tokens still expire after Jwt:ExpirationHours.
+        private async Task RevokeSessionsOnEveryRealmAsync(string username, DateTime validAfter)
+        {
+            var client = httpClientFactory.CreateClient();
+            var unixSeconds = new DateTimeOffset(DateTime.SpecifyKind(validAfter, DateTimeKind.Utc)).ToUnixTimeSeconds();
+            foreach (var realm in ConfiguredRealms)
+            {
+                var ok = await SendToRealmAsync(client, realm, baseUrl => new HttpRequestMessage(
+                    HttpMethod.Post, $"{baseUrl}/api/admin/accounts/{Uri.EscapeDataString(username)}/revoke-sessions")
+                {
+                    Content = JsonContent.Create(new { TokensValidAfter = unixSeconds })
+                });
+                if (!ok)
+                    logger.LogWarning(
+                        "Could not end the existing sessions of '{Username}' on realm '{RealmName}' after a password " +
+                        "change - tokens issued before it stay valid there until they expire.",
+                        username, realm.Name);
+            }
         }
 
         private string InternalSecret => config["Admin:InternalSecret"]
@@ -495,13 +552,17 @@ namespace Myria.Server.Auth.Services
             var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(config["Jwt:Key"]!));
             var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
             var hours = config.GetValue<int>("Jwt:ExpirationHours", 24);
-            var expires = DateTime.UtcNow.AddHours(hours);
+            var now = DateTime.UtcNow;
+            var expires = now.AddHours(hours);
 
             var claims = new[]
             {
                 new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
                 new Claim(JwtRegisteredClaimNames.UniqueName, user.Username),
-                new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
+                new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
+                // Issued-at: realms compare it with the account's session revocation (A07 F1).
+                new Claim(JwtRegisteredClaimNames.Iat,
+                    new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64)
             };
 
             var token = new JwtSecurityToken(
