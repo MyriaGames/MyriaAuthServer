@@ -38,9 +38,16 @@ namespace Myria.Server.Auth.Controllers
                     code = "PasswordChangeRequired",
                     message = "An administrator requires you to change your password before logging in."
                 }),
+                AccountUpdateResult.TooManyAttempts => TooManyAttempts(),
                 _ => Unauthorized(new { message = "Invalid username or password." })
             };
         }
+
+        // Per-account guessing friction (AccountGuessThrottle) - same for real and unknown usernames.
+        private ObjectResult TooManyAttempts() => StatusCode(StatusCodes.Status429TooManyRequests, new
+        {
+            message = "Too many failed attempts for this account. Please wait a few minutes and try again."
+        });
 
         // GDPR Art. 17 — deletes the account and, via each realm's internal admin
         // endpoint, all characters owned by it. Re-verifies the password like login
@@ -62,6 +69,7 @@ namespace Myria.Server.Auth.Controllers
                     {
                         message = "Could not reach one or more realms — account was not deleted. Please try again later."
                     }),
+                AccountUpdateResult.TooManyAttempts => TooManyAttempts(),
                 _ => StatusCode(StatusCodes.Status500InternalServerError)
             };
         }
@@ -88,6 +96,7 @@ namespace Myria.Server.Auth.Controllers
                     {
                         message = "Could not reach one or more realms — username was not changed. Please try again later."
                     }),
+                AccountUpdateResult.TooManyAttempts => TooManyAttempts(),
                 _ => StatusCode(StatusCodes.Status500InternalServerError)
             };
         }
@@ -105,6 +114,7 @@ namespace Myria.Server.Auth.Controllers
                     Unauthorized(new { message = "Invalid username or password." }),
                 AccountUpdateResult.Conflict =>
                     Conflict(new { message = "The new password must be different from the current one." }),
+                AccountUpdateResult.TooManyAttempts => TooManyAttempts(),
                 _ => StatusCode(StatusCodes.Status500InternalServerError)
             };
         }

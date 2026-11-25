@@ -21,11 +21,16 @@ namespace Myria.Server.Auth.Services
         /// <summary>Credentials were right, but an operator flagged the account for a forced password change.</summary>
         PasswordChangeRequired,
         /// <summary>Password-reset link is unknown, expired, already used or superseded.</summary>
-        InvalidToken
+        InvalidToken,
+        /// <summary>The new password breaks PasswordPolicy (common, or contains the username).</summary>
+        WeakPassword,
+        /// <summary>Too many failed password attempts for this account right now (AccountGuessThrottle).</summary>
+        TooManyAttempts
     }
 
     public class AuthService(
-        AuthDbContext db, IConfiguration config, IHttpClientFactory httpClientFactory, ILogger<AuthService> logger)
+        AuthDbContext db, IConfiguration config, IHttpClientFactory httpClientFactory, ILogger<AuthService> logger,
+        AccountGuessThrottle throttle)
     {
         private const int SaltSize = 16;
         private const int HashSize = 32;
@@ -41,6 +46,26 @@ namespace Myria.Server.Auth.Services
         // real user) closes that gap; it can never actually match a real password.
         private static readonly string DummyPasswordHash =
             $"{Convert.ToBase64String(new byte[SaltSize])}:{Convert.ToBase64String(new byte[HashSize])}";
+
+        // The one place a user's password is checked (login, delete, rename, change password): per-
+        // account guessing friction first (AccountGuessThrottle, A07 F2), then the constant-cost check.
+        // Returns Success with the user, InvalidCredentials, or TooManyAttempts.
+        private async Task<(AccountUpdateResult Result, User? User)> CheckPasswordAsync(string username, string password)
+        {
+            using var turn = await throttle.EnterAsync(username);
+            if (turn is null)
+                return (AccountUpdateResult.TooManyAttempts, null);
+
+            var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
+            if (!VerifyPassword(password, user?.PasswordHash ?? DummyPasswordHash) || user is null)
+            {
+                throttle.RecordFailure(username);
+                return (AccountUpdateResult.InvalidCredentials, null);
+            }
+
+            throttle.RecordSuccess(username);
+            return (AccountUpdateResult.Success, user);
+        }
 
         public async Task<AuthResponse?> RegisterAsync(RegisterRequest req)
         {
@@ -67,9 +92,9 @@ namespace Myria.Server.Auth.Services
         // which accounts are flagged without knowing their password.
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> LoginAsync(LoginRequest req)
         {
-            var user = await db.Users.SingleOrDefaultAsync(u => u.Username == req.Username);
-            if (!VerifyPassword(req.Password, user?.PasswordHash ?? DummyPasswordHash) || user is null)
-                return (AccountUpdateResult.InvalidCredentials, null);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            if (user is null)
+                return (check, null);
 
             if (user.MustChangePassword)
                 return (AccountUpdateResult.PasswordChangeRequired, null);
@@ -86,9 +111,9 @@ namespace Myria.Server.Auth.Services
         // for a best-effort, small-scale deployment rather than a distributed transaction.
         public async Task<AccountUpdateResult> DeleteAccountAsync(LoginRequest req)
         {
-            var user = await db.Users.SingleOrDefaultAsync(u => u.Username == req.Username);
-            if (!VerifyPassword(req.Password, user?.PasswordHash ?? DummyPasswordHash) || user is null)
-                return AccountUpdateResult.InvalidCredentials;
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            if (user is null)
+                return check;
 
             return await DeleteUserAsync(user);
         }
@@ -139,9 +164,9 @@ namespace Myria.Server.Auth.Services
         // carries the old username, which no longer matches anything once the rename lands.
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> ChangeUsernameAsync(ChangeUsernameRequest req)
         {
-            var user = await db.Users.SingleOrDefaultAsync(u => u.Username == req.Username);
-            if (!VerifyPassword(req.Password, user?.PasswordHash ?? DummyPasswordHash) || user is null)
-                return (AccountUpdateResult.InvalidCredentials, null);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            if (user is null)
+                return (check, null);
 
             if (req.NewUsername == user.Username)
                 return (AccountUpdateResult.Success, BuildToken(user));
@@ -169,9 +194,9 @@ namespace Myria.Server.Auth.Services
 
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> ChangePasswordAsync(ChangePasswordRequest req)
         {
-            var user = await db.Users.SingleOrDefaultAsync(u => u.Username == req.Username);
-            if (!VerifyPassword(req.OldPassword, user?.PasswordHash ?? DummyPasswordHash) || user is null)
-                return (AccountUpdateResult.InvalidCredentials, null);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.OldPassword);
+            if (user is null)
+                return (check, null);
 
             // A forced change is pointless if the "new" password is the one that was just flagged.
             if (user.MustChangePassword && req.NewPassword == req.OldPassword)
@@ -340,6 +365,11 @@ namespace Myria.Server.Auth.Services
 
             if (request is null || request.ExpiresAt is null || request.ExpiresAt <= now)
                 return AccountUpdateResult.InvalidToken;
+
+            // The request DTO already rejected common passwords; the username is only known now.
+            // The link stays valid, so the user can simply pick another password.
+            if (PasswordPolicy.Problem(newPassword, request.User.Username) is not null)
+                return AccountUpdateResult.WeakPassword;
 
             request.User.PasswordHash = HashPassword(newPassword);
             request.User.MustChangePassword = false;

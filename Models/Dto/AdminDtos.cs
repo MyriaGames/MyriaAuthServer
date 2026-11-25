@@ -32,12 +32,20 @@ namespace Myria.Server.Auth.Models.Dto
         public string Email { get; set; } = string.Empty;
     }
 
-    public class PasswordResetConfirmDto
+    public class PasswordResetConfirmDto : IValidatableObject
     {
         [Required, MaxLength(200)]
         public string Token { get; set; } = string.Empty;
 
         [Required, MinLength(8), MaxLength(128)]
         public string NewPassword { get; set; } = string.Empty;
+
+        // The common-password half of Services/PasswordPolicy; the username isn't known until the
+        // token is looked up, so AuthService.ConfirmPasswordResetAsync checks that half.
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        {
+            if (Services.PasswordPolicy.Problem(NewPassword, null) is { } problem)
+                yield return new ValidationResult(problem, [nameof(NewPassword)]);
+        }
     }
 }

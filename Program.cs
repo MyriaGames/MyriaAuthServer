@@ -83,6 +83,8 @@ Directory.CreateDirectory(Path.GetDirectoryName(sqliteConnStr.DataSource)!);
 builder.Services.AddDbContext<AuthDbContext>(opt => opt.UseSqlite(sqliteConnStr.ConnectionString));
 
 builder.Services.AddScoped<AuthService>();
+// Per-account guessing friction (A07 F2) - complements the per-IP "auth" rate limit below.
+builder.Services.AddSingleton(new AccountGuessThrottle());
 builder.Services.AddHttpClient();
 
 // Basic brute-force / credential-stuffing friction on register+login: 5 attempts per

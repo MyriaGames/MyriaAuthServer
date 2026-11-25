@@ -30,12 +30,20 @@ namespace Myria.Server.Auth.Controllers
             await auth.ConfirmPasswordResetAsync(req.Token, req.NewPassword) switch
             {
                 AccountUpdateResult.Success => NoContent(),
+                // Same shape as the DTO's own validation errors, so clients show it the same way.
+                AccountUpdateResult.WeakPassword => ValidationProblemFor(nameof(req.NewPassword), PasswordPolicy.ContainsUsernameMessage),
                 AccountUpdateResult.InvalidToken => BadRequest(new
                 {
                     message = "This reset link is invalid, expired or has already been used. Ask an administrator for a new one."
                 }),
                 _ => StatusCode(StatusCodes.Status500InternalServerError)
             };
+
+        private IActionResult ValidationProblemFor(string field, string message)
+        {
+            ModelState.AddModelError(field, message);
+            return ValidationProblem(ModelState);
+        }
 
         // The page the operator-sent link points at. Self-contained (no game client involved) and
         // reads the token from the URL fragment, so it never appears in server logs or Referer.
@@ -77,7 +85,7 @@ if (token) history.replaceState(null, '', location.pathname);
 const f = document.getElementById('f'), msg = document.getElementById('msg');
 const say = (t, ok) => { msg.textContent = t; msg.className = ok ? 'ok' : 'err'; };
 if (token) {
-  f.innerHTML = '<label for="p1">New password (8-128 characters)</label><input id="p1" type="password" minlength="8" maxlength="128" required>'
+  f.innerHTML = '<label for="p1">New password (8-128 characters; not a commonly used one, not containing your username)</label><input id="p1" type="password" minlength="8" maxlength="128" required>'
     + '<label for="p2">Repeat new password</label><input id="p2" type="password" minlength="8" maxlength="128" required>'
     + '<button>Set new password</button>';
 } else {
@@ -102,7 +110,8 @@ f.addEventListener('submit', async e => {
       if (r.ok) { f.hidden = true; say('Request sent. An administrator will get back to you by email.', true); return; }
     }
     const body = await r.json().catch(() => ({}));
-    say(r.status === 429 ? 'Too many attempts - wait a minute and try again.' : (body.message || 'Something went wrong (' + r.status + ').'));
+    const firstError = body.errors ? Object.values(body.errors).flat()[0] : null;
+    say(r.status === 429 ? 'Too many attempts - wait a minute and try again.' : (body.message || firstError || 'Something went wrong (' + r.status + ').'));
   } catch { say('Could not reach the server.'); }
   finally { btn.disabled = false; }
 });

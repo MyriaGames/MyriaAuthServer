@@ -2,7 +2,7 @@ using System.ComponentModel.DataAnnotations;
 
 namespace Myria.Server.Auth.Models.Dto
 {
-    public class RegisterRequest
+    public class RegisterRequest : IValidatableObject
     {
         // Letters/digits/underscore/hyphen only - this username is also used as a segment of a
         // locally-constructed save-file path on the client (see Myria.Lib's SafeFileName), so
@@ -15,5 +15,13 @@ namespace Myria.Server.Auth.Models.Dto
         // request, so an attacker can't drive CPU exhaustion by POSTing a multi-MB "password".
         [Required, MinLength(8), MaxLength(128)]
         public string Password { get; set; } = string.Empty;
+
+        // Not a common password, not containing the username (Services/PasswordPolicy). Reported as a
+        // normal validation error on "Password", which every client already shows to the user.
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        {
+            if (Services.PasswordPolicy.Problem(Password, Username) is { } problem)
+                yield return new ValidationResult(problem, [nameof(Password)]);
+        }
     }
 }
