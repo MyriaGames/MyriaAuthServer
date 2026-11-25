@@ -44,7 +44,9 @@ namespace Myria.Server.Auth.Services
 
         public async Task<AuthResponse?> RegisterAsync(RegisterRequest req)
         {
-            if (await db.Users.AnyAsync(u => u.Username == req.Username))
+            // Username comparisons are case-insensitive (NOCASE column, see AuthDbContext).
+            if (await db.Users.AnyAsync(u => u.Username == req.Username) ||
+                await IsUsernameReservedAsync(req.Username))
                 return null;
 
             var user = new User
@@ -93,14 +95,41 @@ namespace Myria.Server.Auth.Services
 
         private async Task<AccountUpdateResult> DeleteUserAsync(User user)
         {
-            if (!await CallOnEveryRealmAsync(realm => new HttpRequestMessage(
+            if (!await CallOnEveryRealmAsync(baseUrl => new HttpRequestMessage(
                     HttpMethod.Delete,
-                    $"{realm.Url.TrimEnd('/')}/api/admin/characters/{Uri.EscapeDataString(user.Username)}")))
+                    $"{baseUrl}/api/admin/characters/{Uri.EscapeDataString(user.Username)}")))
                 return AccountUpdateResult.RealmUnreachable;
 
             db.Users.Remove(user);
+            ReserveUsername(user.Username);
             await db.SaveChangesAsync();
             return AccountUpdateResult.Success;
+        }
+
+        // ── Released usernames (see Models/ReleasedUsername) ─────────────────────
+        // Reserved for as long as a token issued under the old name can still be valid.
+        private TimeSpan UsernameReservation =>
+            TimeSpan.FromHours(Math.Max(1, config.GetValue("Jwt:ExpirationHours", 24)));
+
+        private void ReserveUsername(string username)
+        {
+            var existing = db.ReleasedUsernames.Find(username);
+            if (existing is not null)
+                existing.ReleasedAt = DateTime.UtcNow;
+            else
+                db.ReleasedUsernames.Add(new ReleasedUsername { Username = username });
+        }
+
+        private async Task<bool> IsUsernameReservedAsync(string username)
+        {
+            var cutoff = DateTime.UtcNow - UsernameReservation;
+            var expired = await db.ReleasedUsernames.Where(r => r.ReleasedAt < cutoff).ToListAsync();
+            if (expired.Count > 0)
+            {
+                db.ReleasedUsernames.RemoveRange(expired);
+                await db.SaveChangesAsync();
+            }
+            return await db.ReleasedUsernames.AnyAsync(r => r.Username == username);
         }
 
         // Username is what Character.UserId is keyed by on every realm (see Character.cs), so
@@ -117,17 +146,23 @@ namespace Myria.Server.Auth.Services
             if (req.NewUsername == user.Username)
                 return (AccountUpdateResult.Success, BuildToken(user));
 
-            if (await db.Users.AnyAsync(u => u.Username == req.NewUsername))
+            // A change of case only ("benn" -> "Benn") is the same name (NOCASE): allowed, frees nothing.
+            var caseOnly = string.Equals(req.NewUsername, user.Username, StringComparison.OrdinalIgnoreCase);
+            if (!caseOnly && (await db.Users.AnyAsync(u => u.Username == req.NewUsername) ||
+                              await IsUsernameReservedAsync(req.NewUsername)))
                 return (AccountUpdateResult.Conflict, null);
 
-            if (!await CallOnEveryRealmAsync(realm => new HttpRequestMessage(
-                    HttpMethod.Put, $"{realm.Url.TrimEnd('/')}/api/admin/characters/rename")
+            var oldUsername = user.Username;
+            if (!await CallOnEveryRealmAsync(baseUrl => new HttpRequestMessage(
+                    HttpMethod.Put, $"{baseUrl}/api/admin/characters/rename")
                 {
-                    Content = JsonContent.Create(new { OldUsername = user.Username, NewUsername = req.NewUsername })
+                    Content = JsonContent.Create(new { OldUsername = oldUsername, NewUsername = req.NewUsername })
                 }))
                 return (AccountUpdateResult.RealmUnreachable, null);
 
             user.Username = req.NewUsername;
+            if (!caseOnly)
+                ReserveUsername(oldUsername);
             await db.SaveChangesAsync();
             return (AccountUpdateResult.Success, BuildToken(user));
         }
@@ -412,27 +447,29 @@ namespace Myria.Server.Auth.Services
         // reports failure) on the first realm that can't be reached or rejects the request, leaving
         // the caller to decide not to touch the Users table — see DeleteAccountAsync's remarks on
         // why that's an accepted trade-off rather than a real distributed transaction.
-        private async Task<bool> CallOnEveryRealmAsync(Func<RealmDefinition, HttpRequestMessage> buildRequest)
+        // buildRequest gets the realm's admin base URL (InternalUrl if configured, else Url; no
+        // trailing slash) - see RealmDefinition.AdminUrl.
+        private async Task<bool> CallOnEveryRealmAsync(Func<string, HttpRequestMessage> buildRequest)
         {
             var realms = config.GetSection("Realms").Get<List<RealmDefinition>>() ?? [];
             var client = httpClientFactory.CreateClient();
 
             foreach (var realm in realms)
             {
+                var adminUrl = realm.AdminUrl;
+
                 // Plain-HTTP realms are allowed (see Program.cs's startup banner for the
                 // operator-facing warning), but every single call still needs to be visible in
                 // the logs, not just once at boot — this is the exact moment the internal secret
                 // actually goes out over the network in the clear.
-                if (Uri.TryCreate(realm.Url, UriKind.Absolute, out var realmUri)
-                    && realmUri.Scheme == Uri.UriSchemeHttp
-                    && realmUri.Host is not ("localhost" or "127.0.0.1" or "::1"))
+                if (RealmDefinition.IsInsecure(adminUrl))
                 {
                     logger.LogWarning(
                         "Sending Admin:InternalSecret to realm '{RealmName}' ({RealmUrl}) over plain HTTP.",
-                        realm.Name, realm.Url);
+                        realm.Name, adminUrl);
                 }
 
-                var request = buildRequest(realm);
+                var request = buildRequest(adminUrl);
                 request.Headers.Add("X-Internal-Secret", InternalSecret);
 
                 try

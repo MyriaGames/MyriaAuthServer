@@ -11,8 +11,16 @@ namespace Myria.Server.Auth.Controllers
     [ApiController]
     [Route("api/admin")]
     [InternalAdminOnly]
-    public class AdminController(AuthService auth) : ControllerBase
+    public class AdminController(AuthService auth, IConfiguration config) : ControllerBase
     {
+        // The realm directory for the admin site, with the address to use for each realm's operator
+        // API (InternalUrl if configured - realms only accept operator calls from their own machine).
+        // Same shape as the public /api/realms so older admin sites keep working.
+        [HttpGet("realms")]
+        public IActionResult Realms() =>
+            Ok((config.GetSection("Realms").Get<List<Models.RealmDefinition>>() ?? [])
+                .Select(r => new PublicRealm(r.Id, r.Name, r.AdminUrl)));
+
         [HttpGet("users")]
         public async Task<IActionResult> ListUsers(string? search, int skip = 0, int take = 50)
         {

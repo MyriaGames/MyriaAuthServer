@@ -161,10 +161,9 @@ app.Logger.LogInformation("Myria.Server.Auth starting — version: {Version}", r
 // terminal at startup) - deliberately not a hard failure like the Jwt/Admin/HTTPS checks above.
 var configuredRealms = builder.Configuration.GetSection("Realms")
     .Get<List<Myria.Server.Auth.Models.RealmDefinition>>() ?? [];
+// The admin calls go to AdminUrl (InternalUrl if set), so that's the address that matters here.
 var insecureRealms = configuredRealms
-    .Where(r => Uri.TryCreate(r.Url, UriKind.Absolute, out var uri)
-        && uri.Scheme == Uri.UriSchemeHttp
-        && uri.Host is not ("localhost" or "127.0.0.1" or "::1"))
+    .Where(r => Myria.Server.Auth.Models.RealmDefinition.IsInsecure(r.AdminUrl))
     .ToList();
 
 if (insecureRealms.Count > 0)
@@ -173,7 +172,7 @@ if (insecureRealms.Count > 0)
         app.Logger.LogWarning(
             "INSECURE REALM CONFIG: realm '{RealmName}' ({RealmUrl}) is plain HTTP, not HTTPS. " +
             "Admin:InternalSecret is sent in the clear on every admin call to this realm.",
-            r.Name, r.Url);
+            r.Name, r.AdminUrl);
 
     var prevColor = Console.ForegroundColor;
     Console.ForegroundColor = ConsoleColor.Red;
@@ -182,7 +181,7 @@ if (insecureRealms.Count > 0)
     Console.WriteLine("!!  WARNING: INSECURE REALM CONFIGURATION (plain HTTP)");
     Console.WriteLine("################################################################");
     foreach (var r in insecureRealms)
-        Console.WriteLine($"!!  Realm '{r.Name}' ({r.Url}) is NOT behind HTTPS.");
+        Console.WriteLine($"!!  Realm '{r.Name}' ({r.AdminUrl}) is NOT behind HTTPS.");
     Console.WriteLine("!!  Every admin call (account delete/rename) to a realm above sends");
     Console.WriteLine("!!  Admin:InternalSecret in the clear over the network. This is only");
     Console.WriteLine("!!  acceptable if that realm is unreachable from outside a trusted");

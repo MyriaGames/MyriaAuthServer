@@ -60,6 +60,21 @@ namespace Myria.Server.Auth.Migrations
                     b.ToTable("PasswordResetRequests");
                 });
 
+            modelBuilder.Entity("Myria.Server.Auth.Models.ReleasedUsername", b =>
+                {
+                    b.Property<string>("Username")
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT")
+                        .UseCollation("NOCASE");
+
+                    b.Property<DateTime>("ReleasedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Username");
+
+                    b.ToTable("ReleasedUsernames");
+                });
+
             modelBuilder.Entity("Myria.Server.Auth.Models.User", b =>
                 {
                     b.Property<int>("Id")
@@ -79,7 +94,8 @@ namespace Myria.Server.Auth.Migrations
                     b.Property<string>("Username")
                         .IsRequired()
                         .HasMaxLength(50)
-                        .HasColumnType("TEXT");
+                        .HasColumnType("TEXT")
+                        .UseCollation("NOCASE");
 
                     b.HasKey("Id");
 
