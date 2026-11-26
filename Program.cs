@@ -19,7 +19,7 @@ if (builder.Environment.IsProduction())
 {
     var jwtKey = builder.Configuration["Jwt:Key"];
     var pepper = builder.Configuration["Security:Pepper"];
-    if (jwtKey == "REPLACE_ME_DEV_PLACEHOLDER_KEY" || string.IsNullOrWhiteSpace(jwtKey))
+    if (ProductionSecrets.IsPlaceholder(jwtKey))
         throw new InvalidOperationException(
             "Jwt:Key is still the dev placeholder (or unset) while running in Production. " +
             "Set a real secret via the Jwt__Key environment variable before starting this service.");
@@ -30,13 +30,13 @@ if (builder.Environment.IsProduction())
         throw new InvalidOperationException(
             "Jwt:Key is shorter than 32 bytes while running in Production. Set a longer secret " +
             "via the Jwt__Key environment variable — this key signs every player's session token.");
-    if (pepper == "REPLACE_ME_DEV_PLACEHOLDER_PEPPER" || string.IsNullOrWhiteSpace(pepper))
+    if (ProductionSecrets.IsPlaceholder(pepper))
         throw new InvalidOperationException(
             "Security:Pepper is still the dev placeholder (or unset) while running in Production. " +
             "Set a real secret via the Security__Pepper environment variable before starting this service.");
 
     var adminSecret = builder.Configuration["Admin:InternalSecret"];
-    if (adminSecret == "REPLACE_ME_DEV_PLACEHOLDER_ADMIN_SECRET" || string.IsNullOrWhiteSpace(adminSecret))
+    if (ProductionSecrets.IsPlaceholder(adminSecret))
         throw new InvalidOperationException(
             "Admin:InternalSecret is still the dev placeholder (or unset) while running in Production. " +
             "Set a real secret via the Admin__InternalSecret environment variable before starting this service.");
