@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Myria.Server.Auth.Services;
 
 namespace Myria.Server.Auth.Filters
 {
@@ -25,7 +26,7 @@ namespace Myria.Server.Auth.Filters
             var localIp = http.Connection.LocalIpAddress;
             if (remoteIp is null || !(IPAddress.IsLoopback(remoteIp) || remoteIp.Equals(localIp)))
             {
-                context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
+                Deny(context, "not-on-this-machine");
                 return;
             }
 
@@ -34,7 +35,28 @@ namespace Myria.Server.Auth.Filters
             if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrEmpty(provided) ||
                 !CryptographicOperations.FixedTimeEquals(
                     Encoding.UTF8.GetBytes(provided), Encoding.UTF8.GetBytes(expected)))
-                context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
+            {
+                Deny(context, string.IsNullOrEmpty(provided) ? "no-secret" : "wrong-secret");
+                return;
+            }
+
+            // Reads (lists, lookups) happen on every admin-site page view; only changes are worth a line.
+            if (!HttpMethods.IsGet(http.Request.Method))
+                SecurityLog.Info(Logger(http), "auth.admin.call", null, "allowed", Describe(http));
         }
+
+        // Security review 2026-11-26, A09 F1: a refused operator call (wrong secret, not from this machine)
+        // used to leave no trace.
+        private static void Deny(AuthorizationFilterContext context, string reason)
+        {
+            context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
+            SecurityLog.Warn(Logger(context.HttpContext), "auth.admin.denied", null, "refused",
+                $"{reason};{Describe(context.HttpContext)}");
+        }
+
+        private static ILogger Logger(HttpContext http) =>
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Myria.Server.Auth.Security");
+
+        private static string Describe(HttpContext http) => $"{http.Request.Method}:{http.Request.Path}";
     }
 }

@@ -135,18 +135,27 @@ namespace Myria.Server.Auth.Controllers
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<IActionResult> AdminResetPassword(AdminResetPasswordRequest req)
         {
+            var securityLog = HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                .CreateLogger("Myria.Server.Auth.Security");
             var remoteIp = HttpContext.Connection.RemoteIpAddress;
             if (remoteIp is null || !System.Net.IPAddress.IsLoopback(remoteIp))
+            {
+                SecurityLog.Warn(securityLog, "auth.admin.denied", req.Username, "refused", "not-on-this-machine;admin-password");
                 return StatusCode(StatusCodes.Status403Forbidden);
+            }
 
             var expected = config["Admin:InternalSecret"];
             var provided = Request.Headers["X-Internal-Secret"].ToString();
             if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrEmpty(provided) ||
                 !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
                     System.Text.Encoding.UTF8.GetBytes(provided), System.Text.Encoding.UTF8.GetBytes(expected)))
+            {
+                SecurityLog.Warn(securityLog, "auth.admin.denied", req.Username, "refused",
+                    (string.IsNullOrEmpty(provided) ? "no-secret" : "wrong-secret") + ";admin-password");
                 // Forbid() would throw here — this service has no AddAuthentication/scheme
                 // registered at all (see Program.cs), unlike Realm's AdminController which does.
                 return StatusCode(StatusCodes.Status403Forbidden);
+            }
 
             var result = await auth.AdminResetPasswordAsync(req.Username, req.NewPassword);
             return result switch

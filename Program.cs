@@ -105,6 +105,16 @@ builder.Services.AddHttpClient();
 builder.Services.AddRateLimiter(opt =>
 {
     opt.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    // A hammering client used to be throttled without a trace (security review 2026-11-26, A09 F1).
+    // No IP address in the line (privacy policy §2.3) - only that it happened, and where.
+    opt.OnRejected = (ctx, _) =>
+    {
+        var log = ctx.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Myria.Server.Auth.Security");
+        SecurityLog.Warn(log, "auth.ratelimit.rejected", null, "refused",
+            $"{ctx.HttpContext.Request.Method}:{ctx.HttpContext.Request.Path}");
+        return ValueTask.CompletedTask;
+    };
     opt.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new FixedWindowRateLimiterOptions

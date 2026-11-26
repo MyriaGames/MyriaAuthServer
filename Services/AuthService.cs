@@ -45,17 +45,24 @@ namespace Myria.Server.Auth.Services
         // The one place a user's password is checked (login, delete, rename, change password): per-
         // account guessing friction first (AccountGuessThrottle, A07 F2), then the constant-cost check.
         // Returns Success with the user, InvalidCredentials, or TooManyAttempts.
-        private async Task<(AccountUpdateResult Result, User? User)> CheckPasswordAsync(string username, string password)
+        // <paramref name="operation"/> names the caller in the security log (login, delete, rename, change-password).
+        private async Task<(AccountUpdateResult Result, User? User)> CheckPasswordAsync(string username, string password,
+            string operation)
         {
             using var turn = await throttle.EnterAsync(username);
             if (turn is null)
+            {
+                SecurityLog.Warn(logger, "auth.credentials.throttled", username, "refused", operation);
                 return (AccountUpdateResult.TooManyAttempts, null);
+            }
 
             var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
             if (!PasswordHashing.Verify(password, user?.PasswordHash ?? DummyPasswordHash, Pepper, out var needsRehash)
                 || user is null)
             {
                 throttle.RecordFailure(username);
+                // Same event whether or not the account exists - the log must not become an enumeration aid.
+                SecurityLog.Warn(logger, "auth.credentials.failed", username, "refused", operation);
                 return (AccountUpdateResult.InvalidCredentials, null);
             }
 
@@ -74,7 +81,10 @@ namespace Myria.Server.Auth.Services
             // Username comparisons are case-insensitive (NOCASE column, see AuthDbContext).
             if (await db.Users.AnyAsync(u => u.Username == req.Username) ||
                 await IsUsernameReservedAsync(req.Username))
+            {
+                SecurityLog.Info(logger, "auth.register", req.Username, "refused", "name-taken");
                 return null;
+            }
 
             var user = new User
             {
@@ -85,6 +95,7 @@ namespace Myria.Server.Auth.Services
             db.Users.Add(user);
             await db.SaveChangesAsync();
 
+            SecurityLog.Info(logger, "auth.register", user.Username, "ok");
             return BuildToken(user);
         }
 
@@ -94,13 +105,17 @@ namespace Myria.Server.Auth.Services
         // which accounts are flagged without knowing their password.
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> LoginAsync(LoginRequest req)
         {
-            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password, "login");
             if (user is null)
                 return (check, null);
 
             if (user.MustChangePassword)
+            {
+                SecurityLog.Info(logger, "auth.login", user.Username, "password-change-required");
                 return (AccountUpdateResult.PasswordChangeRequired, null);
+            }
 
+            SecurityLog.Info(logger, "auth.login", user.Username, "ok");
             return (AccountUpdateResult.Success, BuildToken(user));
         }
 
@@ -113,23 +128,27 @@ namespace Myria.Server.Auth.Services
         // for a best-effort, small-scale deployment rather than a distributed transaction.
         public async Task<AccountUpdateResult> DeleteAccountAsync(LoginRequest req)
         {
-            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password, "delete");
             if (user is null)
                 return check;
 
-            return await DeleteUserAsync(user);
+            return await DeleteUserAsync(user, "self");
         }
 
-        private async Task<AccountUpdateResult> DeleteUserAsync(User user)
+        private async Task<AccountUpdateResult> DeleteUserAsync(User user, string by)
         {
             if (!await CallOnEveryRealmAsync(baseUrl => new HttpRequestMessage(
                     HttpMethod.Delete,
                     $"{baseUrl}/api/admin/characters/{Uri.EscapeDataString(user.Username)}")))
+            {
+                SecurityLog.Warn(logger, "auth.account.deleted", user.Username, "failed", $"by-{by};realm-unreachable");
                 return AccountUpdateResult.RealmUnreachable;
+            }
 
             db.Users.Remove(user);
             ReserveUsername(user.Username);
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.account.deleted", user.Username, "ok", $"by-{by}");
             return AccountUpdateResult.Success;
         }
 
@@ -166,7 +185,7 @@ namespace Myria.Server.Auth.Services
         // carries the old username, which no longer matches anything once the rename lands.
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> ChangeUsernameAsync(ChangeUsernameRequest req)
         {
-            var (check, user) = await CheckPasswordAsync(req.Username, req.Password);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.Password, "rename");
             if (user is null)
                 return (check, null);
 
@@ -205,10 +224,12 @@ namespace Myria.Server.Auth.Services
             {
                 await tx.RollbackAsync();
                 db.ChangeTracker.Clear();
+                SecurityLog.Warn(logger, "auth.account.renamed", oldUsername, "failed", $"to-{req.NewUsername};realm-unreachable");
                 return (AccountUpdateResult.RealmUnreachable, null);
             }
 
             await tx.CommitAsync();
+            SecurityLog.Info(logger, "auth.account.renamed", oldUsername, "ok", $"to-{req.NewUsername}");
             return (AccountUpdateResult.Success, BuildToken(user));
         }
 
@@ -248,7 +269,7 @@ namespace Myria.Server.Auth.Services
 
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> ChangePasswordAsync(ChangePasswordRequest req)
         {
-            var (check, user) = await CheckPasswordAsync(req.Username, req.OldPassword);
+            var (check, user) = await CheckPasswordAsync(req.Username, req.OldPassword, "change-password");
             if (user is null)
                 return (check, null);
 
@@ -256,9 +277,11 @@ namespace Myria.Server.Auth.Services
             if (user.MustChangePassword && req.NewPassword == req.OldPassword)
                 return (AccountUpdateResult.Conflict, null);
 
+            var wasForced = user.MustChangePassword;
             user.PasswordHash = HashPassword(req.NewPassword);
             user.MustChangePassword = false;
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.password.changed", user.Username, "ok", wasForced ? "forced" : "self");
 
             // Sessions opened with the old password end; the token returned below is issued after the
             // cut-off, so the caller's own new session keeps working.
@@ -279,7 +302,11 @@ namespace Myria.Server.Auth.Services
             await PurgeStaleResetRequestsAsync();
 
             var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
-            if (user is null) return;
+            if (user is null)
+            {
+                SecurityLog.Info(logger, "auth.reset.requested", username, "no-such-account");
+                return;
+            }
 
             var email = string.IsNullOrWhiteSpace(contactEmail) ? null : contactEmail.Trim();
             var pending = await db.PasswordResetRequests.FirstOrDefaultAsync(r =>
@@ -291,11 +318,13 @@ namespace Myria.Server.Auth.Services
                     pending.ContactEmail = email;
                     await db.SaveChangesAsync();
                 }
+                SecurityLog.Info(logger, "auth.reset.requested", user.Username, "already-pending");
                 return;
             }
 
             db.PasswordResetRequests.Add(new PasswordResetRequest { UserId = user.Id, ContactEmail = email });
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.reset.requested", user.Username, "recorded");
         }
 
         // Data minimisation for the contact emails: requests nobody finished within this many days
@@ -387,6 +416,8 @@ namespace Myria.Server.Auth.Services
             request.IssuedAt = now;
             request.ExpiresAt = now.AddMinutes(minutes);
             await db.SaveChangesAsync();
+            // Never the link or token itself - only that one was issued.
+            SecurityLog.Info(logger, "auth.reset.link_issued", request.User.Username, "ok", $"valid-{minutes}min");
 
             // The token rides in the URL *fragment*: it is never sent to the server in the page
             // request, so it stays out of access logs and Referer headers. The page's script reads
@@ -406,6 +437,7 @@ namespace Myria.Server.Auth.Services
             request.TokenHash = null;
             request.ContactEmail = null;
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.reset.dismissed", null, "ok", $"request-{requestId}");
             return AccountUpdateResult.Success;
         }
 
@@ -418,7 +450,11 @@ namespace Myria.Server.Auth.Services
                 .SingleOrDefaultAsync(r => r.TokenHash == hash && r.Status == PasswordResetStatus.Issued);
 
             if (request is null || request.ExpiresAt is null || request.ExpiresAt <= now)
+            {
+                SecurityLog.Warn(logger, "auth.reset.token_invalid", request?.User.Username, "refused",
+                    request is null ? "unknown-token" : "expired");
                 return AccountUpdateResult.InvalidToken;
+            }
 
             // The request DTO already rejected common passwords; the username is only known now.
             // The link stays valid, so the user can simply pick another password.
@@ -444,6 +480,7 @@ namespace Myria.Server.Auth.Services
             }
 
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.password.reset", request.User.Username, "ok", "reset-link");
             await RevokeSessionsOnEveryRealmAsync(request.User.Username, now);
             return AccountUpdateResult.Success;
         }
@@ -481,7 +518,7 @@ namespace Myria.Server.Auth.Services
         public async Task<AccountUpdateResult> AdminDeleteAccountAsync(string username)
         {
             var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
-            return user is null ? AccountUpdateResult.NotFound : await DeleteUserAsync(user);
+            return user is null ? AccountUpdateResult.NotFound : await DeleteUserAsync(user, "operator");
         }
 
         public async Task<AccountUpdateResult> AdminSetMustChangePasswordAsync(string username, bool required)
@@ -492,6 +529,7 @@ namespace Myria.Server.Auth.Services
 
             user.MustChangePassword = required;
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.admin.force_change", user.Username, required ? "required" : "cleared");
 
             // An operator forces a change when the password is suspected known to someone else - so
             // whoever is logged in with it is thrown out too, not just kept from logging in again.
@@ -548,6 +586,7 @@ namespace Myria.Server.Auth.Services
                 r.ContactEmail = null;
             }
             await db.SaveChangesAsync();
+            SecurityLog.Info(logger, "auth.admin.password_set", user.Username, "ok", "temporary");
 
             await RevokeSessionsOnEveryRealmAsync(user.Username, DateTime.UtcNow);
             return AccountUpdateResult.Success;
