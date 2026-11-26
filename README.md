@@ -33,7 +33,7 @@ All of the clients above call this service to register/log in/manage an account,
 
 ## Requirements
 
-- .NET 8 SDK (targets `net8.0`, `Microsoft.NET.Sdk.Web`)
+- .NET 10 SDK (targets `net10.0`, `Microsoft.NET.Sdk.Web`)
 - No external database — accounts are stored in a local SQLite file.
 
 ## Getting started / local development

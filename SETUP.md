@@ -14,7 +14,7 @@ configuration in isolation.
 
 ## Prerequisites
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) for local development, or
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for local development, or
   nothing beyond the OS for a published self-contained binary.
 - No external database — accounts are stored in a local SQLite file.
 

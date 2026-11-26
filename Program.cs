@@ -4,7 +4,6 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.OpenApi.Models;
 using Myria.Server.Auth.Data;
 using Myria.Server.Auth.Services;
 
@@ -136,12 +135,6 @@ foreach (var proxy in builder.Configuration.GetSection("ForwardedHeaders:Trusted
 
 builder.Services.AddControllers().AddJsonOptions(opt =>
     opt.JsonSerializerOptions.PropertyNameCaseInsensitive = true);
-builder.Services.AddEndpointsApiExplorer();
-
-builder.Services.AddSwaggerGen(c =>
-{
-    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Myria.Server.Auth API", Version = "v1" });
-});
 
 var app = builder.Build();
 
@@ -208,12 +201,6 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
     db.Database.Migrate();
-}
-
-if (app.Environment.IsDevelopment())
-{
-    app.UseSwagger();
-    app.UseSwaggerUI();
 }
 
 // No app.UseHttpsRedirection() here: Production is now HTTPS-only at the Kestrel level (see
