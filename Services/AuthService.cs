@@ -32,20 +32,15 @@ namespace Myria.Server.Auth.Services
         AuthDbContext db, IConfiguration config, IHttpClientFactory httpClientFactory, ILogger<AuthService> logger,
         AccountGuessThrottle throttle)
     {
-        private const int SaltSize = 16;
-        private const int HashSize = 32;
-        private const int Iterations = 200_000;
-
         // A fixed, meaningless stored hash used only to burn the same PBKDF2 cost when a
-        // username doesn't exist. VerifyPassword itself is already constant-time for a genuine
-        // comparison (CryptographicOperations.FixedTimeEquals), but every call site used to
-        // short-circuit past it entirely via "user is null || !VerifyPassword(...)" - skipping
-        // ~200k PBKDF2-SHA512 iterations makes a nonexistent-username response measurably
-        // faster than a wrong-password one, which is a reliable timing oracle for account
-        // enumeration. Always calling VerifyPassword (against this dummy hash when there's no
-        // real user) closes that gap; it can never actually match a real password.
-        private static readonly string DummyPasswordHash =
-            $"{Convert.ToBase64String(new byte[SaltSize])}:{Convert.ToBase64String(new byte[HashSize])}";
+        // username doesn't exist. The comparison itself is constant-time
+        // (CryptographicOperations.FixedTimeEquals), but every call site used to short-circuit
+        // past it entirely via "user is null || !VerifyPassword(...)" - skipping ~200k
+        // PBKDF2-SHA512 iterations makes a nonexistent-username response measurably faster than a
+        // wrong-password one, which is a reliable timing oracle for account enumeration. Always
+        // verifying (against this dummy hash when there's no real user) closes that gap; it can
+        // never actually match a real password.
+        private static readonly string DummyPasswordHash = PasswordHashing.Dummy;
 
         // The one place a user's password is checked (login, delete, rename, change password): per-
         // account guessing friction first (AccountGuessThrottle, A07 F2), then the constant-cost check.
@@ -57,13 +52,20 @@ namespace Myria.Server.Auth.Services
                 return (AccountUpdateResult.TooManyAttempts, null);
 
             var user = await db.Users.SingleOrDefaultAsync(u => u.Username == username);
-            if (!VerifyPassword(password, user?.PasswordHash ?? DummyPasswordHash) || user is null)
+            if (!PasswordHashing.Verify(password, user?.PasswordHash ?? DummyPasswordHash, Pepper, out var needsRehash)
+                || user is null)
             {
                 throttle.RecordFailure(username);
                 return (AccountUpdateResult.InvalidCredentials, null);
             }
 
             throttle.RecordSuccess(username);
+            // Stored with older parameters (A04 F3): replace it now that we have the password.
+            if (needsRehash)
+            {
+                user.PasswordHash = HashPassword(password);
+                await db.SaveChangesAsync();
+            }
             return (AccountUpdateResult.Success, user);
         }
 
@@ -670,35 +672,6 @@ namespace Myria.Server.Auth.Services
         private string Pepper => config["Security:Pepper"]
             ?? throw new InvalidOperationException("Security:Pepper is not configured.");
 
-        private string HashPassword(string password)
-        {
-            byte[] salt = RandomNumberGenerator.GetBytes(SaltSize);
-            byte[] hash = Rfc2898DeriveBytes.Pbkdf2(
-                Encoding.UTF8.GetBytes(password + Pepper),
-                salt,
-                Iterations,
-                HashAlgorithmName.SHA512,
-                HashSize);
-
-            return $"{Convert.ToBase64String(salt)}:{Convert.ToBase64String(hash)}";
-        }
-
-        private bool VerifyPassword(string password, string stored)
-        {
-            var parts = stored.Split(':');
-            if (parts.Length != 2) return false;
-
-            byte[] salt = Convert.FromBase64String(parts[0]);
-            byte[] expectedHash = Convert.FromBase64String(parts[1]);
-
-            byte[] actualHash = Rfc2898DeriveBytes.Pbkdf2(
-                Encoding.UTF8.GetBytes(password + Pepper),
-                salt,
-                Iterations,
-                HashAlgorithmName.SHA512,
-                HashSize);
-
-            return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
-        }
+        private string HashPassword(string password) => PasswordHashing.Hash(password, Pepper);
     }
 }
