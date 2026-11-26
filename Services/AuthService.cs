@@ -177,19 +177,71 @@ namespace Myria.Server.Auth.Services
                               await IsUsernameReservedAsync(req.NewUsername)))
                 return (AccountUpdateResult.Conflict, null);
 
+            // The auth row is written first, inside a transaction that is only committed once every
+            // realm has renamed too. The realms used to be renamed BEFORE this save: if someone
+            // registered the same name in between, the unique index failed the save (500) while the
+            // characters already sat under that name - i.e. with the other person's new account
+            // (security review 2026-11-26, A10 F3). Now the index decides before any realm is touched.
             var oldUsername = user.Username;
-            if (!await CallOnEveryRealmAsync(baseUrl => new HttpRequestMessage(
-                    HttpMethod.Put, $"{baseUrl}/api/admin/characters/rename")
-                {
-                    Content = JsonContent.Create(new { OldUsername = oldUsername, NewUsername = req.NewUsername })
-                }))
-                return (AccountUpdateResult.RealmUnreachable, null);
-
+            await using var tx = await db.Database.BeginTransactionAsync();
             user.Username = req.NewUsername;
             if (!caseOnly)
                 ReserveUsername(oldUsername);
-            await db.SaveChangesAsync();
+            try
+            {
+                await db.SaveChangesAsync();
+            }
+            catch (DbUpdateException)
+            {
+                await tx.RollbackAsync();
+                db.ChangeTracker.Clear();
+                return (AccountUpdateResult.Conflict, null);
+            }
+
+            var renamed = await RenameOnRealmsAsync(oldUsername, req.NewUsername);
+            if (renamed is null)
+            {
+                await tx.RollbackAsync();
+                db.ChangeTracker.Clear();
+                return (AccountUpdateResult.RealmUnreachable, null);
+            }
+
+            await tx.CommitAsync();
             return (AccountUpdateResult.Success, BuildToken(user));
+        }
+
+        // Renames the characters on every realm. On the first failure the realms already renamed are
+        // renamed back (best effort, logged), and null is returned - so a half-renamed account across
+        // several realms doesn't stay behind.
+        private async Task<List<RealmDefinition>?> RenameOnRealmsAsync(string from, string to)
+        {
+            var client = httpClientFactory.CreateClient();
+            HttpRequestMessage Request(string baseUrl, string oldName, string newName) =>
+                new(HttpMethod.Put, $"{baseUrl}/api/admin/characters/rename")
+                {
+                    Content = JsonContent.Create(new { OldUsername = oldName, NewUsername = newName })
+                };
+
+            var done = new List<RealmDefinition>();
+            foreach (var realm in ConfiguredRealms)
+            {
+                if (await SendToRealmAsync(client, realm, baseUrl => Request(baseUrl, from, to)))
+                {
+                    done.Add(realm);
+                    continue;
+                }
+
+                foreach (var back in done)
+                {
+                    if (!await SendToRealmAsync(client, back, baseUrl => Request(baseUrl, to, from)))
+                        logger.LogError(
+                            "Rename {From} -> {To} failed on realm '{Failed}'; renaming back on realm '{Realm}' failed too - " +
+                            "its characters now sit under '{To}' while the account is still '{From}'. Fix by hand.",
+                            from, to, realm.Name, back.Name, to, from);
+                }
+                return null;
+            }
+            return done;
         }
 
         public async Task<(AccountUpdateResult Result, AuthResponse? Response)> ChangePasswordAsync(ChangePasswordRequest req)
@@ -516,6 +568,8 @@ namespace Myria.Server.Auth.Services
             return true;
         }
 
+        private static readonly TimeSpan RealmCallTimeout = TimeSpan.FromSeconds(10);
+
         private List<RealmDefinition> ConfiguredRealms =>
             config.GetSection("Realms").Get<List<RealmDefinition>>() ?? [];
 
@@ -541,7 +595,10 @@ namespace Myria.Server.Auth.Services
 
             try
             {
-                var response = await client.SendAsync(request);
+                // Bounded: a rename holds the auth database's write transaction while the realms are
+                // called (A10 F3), so a hanging realm must not block it for HttpClient's default 100 s.
+                using var timeout = new CancellationTokenSource(RealmCallTimeout);
+                var response = await client.SendAsync(request, timeout.Token);
                 return response.IsSuccessStatusCode;
             }
             catch (Exception)
