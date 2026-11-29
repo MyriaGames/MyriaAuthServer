@@ -195,8 +195,7 @@ public class AdminAndResetTests
 
         Assert.Equal(AccountUpdateResult.Success, await host.Service.AdminDeleteAccountAsync("alice"));
 
-        var call = Assert.Single(host.Realms.Requests);
-        Assert.Equal(HttpMethod.Delete, call.Method);
+        var call = Assert.Single(host.Realms.Requests, r => r.Method == HttpMethod.Delete);
         Assert.EndsWith("/api/admin/characters/alice", call.Uri.AbsolutePath);
         Assert.Empty(host.Db.Users);
         Assert.Empty(host.Db.PasswordResetRequests);

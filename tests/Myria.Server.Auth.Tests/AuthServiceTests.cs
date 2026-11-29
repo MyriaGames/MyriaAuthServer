@@ -183,8 +183,15 @@ public class AuthServiceTests
 
         Assert.Equal(AccountUpdateResult.Success, result);
         Assert.Empty(host.Db.Users);
-        Assert.Equal(2, host.Realms.Requests.Count);
-        Assert.All(host.Realms.Requests, r => Assert.Equal(HttpMethod.Delete, r.Method));
+        // Every realm deletes the characters first, then the account's tokens are revoked on every
+        // realm (v0.2 audit V02-011: a still-valid token could create characters for the next owner).
+        Assert.Equal(4, host.Realms.Requests.Count);
+        Assert.All(host.Realms.Requests.Take(2), r => Assert.Equal(HttpMethod.Delete, r.Method));
+        Assert.All(host.Realms.Requests.Skip(2), r =>
+        {
+            Assert.Equal(HttpMethod.Post, r.Method);
+            Assert.EndsWith("/api/admin/accounts/alice/revoke-sessions", r.Uri.AbsolutePath);
+        });
         Assert.All(host.Realms.Requests, r =>
             Assert.Equal(AuthTestHost.TestInternalSecret, r.InternalSecret));
     }
@@ -205,7 +212,7 @@ public class AuthServiceTests
             Password = Password
         });
 
-        var uri = host.Realms.Requests.Single().Uri;
+        var uri = host.Realms.Requests.Single(r => r.Method == HttpMethod.Delete).Uri;
 
         Assert.Equal("/api/admin/characters/%C3%A4lice-1", uri.AbsolutePath);
     }

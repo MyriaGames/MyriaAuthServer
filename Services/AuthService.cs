@@ -145,6 +145,11 @@ namespace Myria.Server.Auth.Services
                 return AccountUpdateResult.RealmUnreachable;
             }
 
+            // Tokens of the deleted account stayed valid for up to Jwt:ExpirationHours, so a still
+            // logged-in client could create new characters under the deleted username - which the
+            // next registrant of that name would then own.
+            await RevokeSessionsOnEveryRealmAsync(user.Username, DateTime.UtcNow);
+
             db.Users.Remove(user);
             ReserveUsername(user.Username);
             await db.SaveChangesAsync();

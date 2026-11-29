@@ -133,7 +133,7 @@ public class AccountIdentityTests
 
         Assert.Equal(AccountUpdateResult.Success, await host.Service.DeleteAccountAsync(Login("alice")));
 
-        var call = Assert.Single(host.Realms.Requests);
+        var call = Assert.Single(host.Realms.Requests, r => r.Method == HttpMethod.Delete);
         Assert.Equal("http://127.0.0.1:5443/api/admin/characters/alice", call.Uri.ToString());
     }
 
@@ -146,7 +146,7 @@ public class AccountIdentityTests
         await host.Service.DeleteAccountAsync(Login("alice"));
 
         Assert.Equal("https://example.org/luria/api/admin/characters/alice",
-            Assert.Single(host.Realms.Requests).Uri.ToString());
+            Assert.Single(host.Realms.Requests, r => r.Method == HttpMethod.Delete).Uri.ToString());
     }
 
     [Fact]
