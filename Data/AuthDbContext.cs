@@ -19,6 +19,7 @@ namespace Myria.Server.Auth.Data
             modelBuilder.Entity<User>(e =>
             {
                 e.HasIndex(u => u.Username).IsUnique();
+                e.HasIndex(u => u.UsernameKey).IsUnique();
                 e.Property(u => u.Username).HasMaxLength(50).UseCollation("NOCASE");
             });
 

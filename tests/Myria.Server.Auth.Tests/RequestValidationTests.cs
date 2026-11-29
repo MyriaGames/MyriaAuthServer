@@ -42,15 +42,14 @@ public class RequestValidationTests
     [InlineData("alice")]
     [InlineData("Alice_1")]
     [InlineData("alice-bob")]
+    [InlineData("Ärger")]      // Unicode letters are allowed (\p{L}); "taken" is decided on NameKey
+    [InlineData("玩家一")]      // ...including non-Latin scripts
     public void Register_AcceptsAllowedUsernames(string username)
     {
         Assert.True(IsValid(Register(username)));
     }
 
     [Theory]
-    [InlineData("Ärger")]              // non-ASCII letters: their case isn't folded by SQLite NOCASE
-    [InlineData("émile")]
-    [InlineData("玩家一")]
     [InlineData("../etc/passwd")]      // path traversal
     [InlineData("..\\..\\windows")]    // path traversal, Windows separators
     [InlineData("alice/bob")]          // any separator at all

@@ -15,7 +15,7 @@ namespace Myria.Server.Auth.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "8.0.11");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
 
             modelBuilder.Entity("Myria.Server.Auth.Models.PasswordResetRequest", b =>
                 {
@@ -97,9 +97,16 @@ namespace Myria.Server.Auth.Migrations
                         .HasColumnType("TEXT")
                         .UseCollation("NOCASE");
 
+                    b.Property<string>("UsernameKey")
+                        .HasMaxLength(120)
+                        .HasColumnType("TEXT");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Username")
+                        .IsUnique();
+
+                    b.HasIndex("UsernameKey")
                         .IsUnique();
 
                     b.ToTable("Users");
