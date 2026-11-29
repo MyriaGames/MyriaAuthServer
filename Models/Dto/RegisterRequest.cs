@@ -8,7 +8,10 @@ namespace Myria.Server.Auth.Models.Dto
         // locally-constructed save-file path on the client (see Myria.Lib's SafeFileName), so
         // rejecting path-traversal/invalid-filename characters here (rather than relying on the
         // client to sanitize) removes the actual root cause instead of just the symptom.
-        [Required, MinLength(3), MaxLength(50), RegularExpression(@"^[\p{L}\p{N}_-]+$")]
+        // ASCII only (user decision 2026-11-29): with Unicode letters, names differing only in
+        // non-ASCII case ("Émile"/"émile") passed the unique check (SQLite NOCASE folds ASCII only)
+        // but were treated as the same name everywhere the server compares OrdinalIgnoreCase.
+        [Required, MinLength(3), MaxLength(50), RegularExpression(@"^[A-Za-z0-9_-]+$")]
         public string Username { get; set; } = string.Empty;
 
         // Upper bound caps how much text gets fed into PBKDF2-SHA512 (200k iterations) per
