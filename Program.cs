@@ -224,6 +224,11 @@ using (var scope = app.Services.CreateScope())
 // Must run before UseRateLimiter and the controllers' loopback checks, which all read
 // Connection.RemoteIpAddress - see the reverse-proxy note above the rate limiter.
 app.UseForwardedHeaders(forwardedHeadersOptions);
+// Outdated game clients are refused (see ClientVersionGate) - before rate limiting/auth, so they
+// get the readable "please update" answer rather than some later error.
+Myria.Server.Auth.Services.ClientVersionGate.Use(app, Myria.Server.Auth.Services.ClientVersionGate.Required(
+    app.Configuration["Clients:MinimumVersion"],
+    File.Exists(versionMarkerPath) ? File.ReadAllText(versionMarkerPath) : null));
 app.UseRateLimiter();
 app.MapControllers();
 
