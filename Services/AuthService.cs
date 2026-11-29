@@ -78,8 +78,9 @@ namespace Myria.Server.Auth.Services
 
         public async Task<AuthResponse?> RegisterAsync(RegisterRequest req)
         {
-            // Username comparisons are case-insensitive (NOCASE column, see AuthDbContext).
-            if (await db.Users.AnyAsync(u => u.Username == req.Username) ||
+            // Taken = same NameKey (accents removed, case folded): "Émile" is taken by "emile".
+            var key = NameKey.For(req.Username);
+            if (await db.Users.AnyAsync(u => u.UsernameKey == key || u.Username == req.Username) ||
                 await IsUsernameReservedAsync(req.Username))
             {
                 SecurityLog.Info(logger, "auth.register", req.Username, "refused", "name-taken");
@@ -89,11 +90,22 @@ namespace Myria.Server.Auth.Services
             var user = new User
             {
                 Username = req.Username,
+                UsernameKey = key,
                 PasswordHash = HashPassword(req.Password)
             };
 
             db.Users.Add(user);
-            await db.SaveChangesAsync();
+            try
+            {
+                await db.SaveChangesAsync();
+            }
+            catch (DbUpdateException)
+            {
+                // The same name (key) registered at the same moment - the unique index decided.
+                db.ChangeTracker.Clear();
+                SecurityLog.Info(logger, "auth.register", req.Username, "refused", "name-taken");
+                return null;
+            }
 
             SecurityLog.Info(logger, "auth.register", user.Username, "ok");
             return BuildToken(user);
@@ -162,13 +174,15 @@ namespace Myria.Server.Auth.Services
         private TimeSpan UsernameReservation =>
             TimeSpan.FromHours(Math.Max(1, config.GetValue("Jwt:ExpirationHours", 24)));
 
+        // Reservations are stored by NameKey, so a freed "Émile" also blocks "emile" for the period.
         private void ReserveUsername(string username)
         {
-            var existing = db.ReleasedUsernames.Find(username);
+            var key = NameKey.For(username);
+            var existing = db.ReleasedUsernames.Find(key);
             if (existing is not null)
                 existing.ReleasedAt = DateTime.UtcNow;
             else
-                db.ReleasedUsernames.Add(new ReleasedUsername { Username = username });
+                db.ReleasedUsernames.Add(new ReleasedUsername { Username = key });
         }
 
         private async Task<bool> IsUsernameReservedAsync(string username)
@@ -180,7 +194,8 @@ namespace Myria.Server.Auth.Services
                 db.ReleasedUsernames.RemoveRange(expired);
                 await db.SaveChangesAsync();
             }
-            return await db.ReleasedUsernames.AnyAsync(r => r.Username == username);
+            var key = NameKey.For(username);
+            return await db.ReleasedUsernames.AnyAsync(r => r.Username == key || r.Username == username);
         }
 
         // Username is what Character.UserId is keyed by on every realm (see Character.cs), so
@@ -197,9 +212,11 @@ namespace Myria.Server.Auth.Services
             if (req.NewUsername == user.Username)
                 return (AccountUpdateResult.Success, BuildToken(user));
 
-            // A change of case only ("benn" -> "Benn") is the same name (NOCASE): allowed, frees nothing.
-            var caseOnly = string.Equals(req.NewUsername, user.Username, StringComparison.OrdinalIgnoreCase);
-            if (!caseOnly && (await db.Users.AnyAsync(u => u.Username == req.NewUsername) ||
+            // A change of case or accents only ("benn" -> "Benn", "Emile" -> "Émile") keeps the same
+            // NameKey: allowed, frees nothing.
+            var newKey = NameKey.For(req.NewUsername);
+            var caseOnly = newKey == NameKey.For(user.Username);
+            if (!caseOnly && (await db.Users.AnyAsync(u => u.UsernameKey == newKey || u.Username == req.NewUsername) ||
                               await IsUsernameReservedAsync(req.NewUsername)))
                 return (AccountUpdateResult.Conflict, null);
 
@@ -211,6 +228,7 @@ namespace Myria.Server.Auth.Services
             var oldUsername = user.Username;
             await using var tx = await db.Database.BeginTransactionAsync();
             user.Username = req.NewUsername;
+            user.UsernameKey = newKey;
             if (!caseOnly)
                 ReserveUsername(oldUsername);
             try

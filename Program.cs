@@ -211,6 +211,11 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
     db.Database.Migrate();
+
+    // Accounts from before UsernameKey existed get theirs now (NameKey can't be computed in SQL).
+    var unkeyed = db.Users.Where(u => u.UsernameKey == null).ToList();
+    foreach (var u in unkeyed) u.UsernameKey = Myria.Server.Auth.Services.NameKey.For(u.Username);
+    if (unkeyed.Count > 0) db.SaveChanges();
 }
 
 // No app.UseHttpsRedirection() here: Production is now HTTPS-only at the Kestrel level (see

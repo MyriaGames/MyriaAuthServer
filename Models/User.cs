@@ -9,6 +9,12 @@ namespace Myria.Server.Auth.Models
         [MaxLength(50)]
         public string Username { get; set; } = string.Empty;
 
+        // NameKey.For(Username): accents removed, case folded - unique, so names that differ only
+        // in accents or case can't both exist. Null only for rows from before the column existed
+        // until the startup backfill (Program.cs) fills them in.
+        [MaxLength(120)]
+        public string? UsernameKey { get; set; }
+
         public string PasswordHash { get; set; } = string.Empty;
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
