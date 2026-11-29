@@ -21,6 +21,14 @@ public class ClientVersionGateTests
         Assert.Equal(refused, ClientVersionGate.Refuses("POST", "/api/auth/login", clientVersion, userAgent, Required));
 
     [Theory]
+    [InlineData("0.3.0", "mono", false)]      // Myria World: own version line, its realm gates it (MONO-013)
+    [InlineData(null, "MONO", false)]
+    [InlineData("0.2.31", "classic", true)]   // any other client value is the classic rule
+    [InlineData("0.2.31", null, true)]
+    public void MonoLogins_AreNotGatedByTheClassicVersion(string? clientVersion, string? client, bool refused) =>
+        Assert.Equal(refused, ClientVersionGate.Refuses("POST", "/api/auth/login", clientVersion, null, Required, client));
+
+    [Theory]
     [InlineData("POST", "/api/auth/register")]
     [InlineData("DELETE", "/api/auth/account")]
     [InlineData("PUT", "/api/auth/username")]

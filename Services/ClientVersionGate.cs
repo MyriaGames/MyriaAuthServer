@@ -13,11 +13,16 @@ namespace Myria.Server.Auth.Services
     /// unless it comes from a browser (User-Agent "Mozilla/..."; the game's HttpClient sends none),
     /// since clients from before 0.2.32 don't send it. The realm enforces the same rule on every
     /// game endpoint regardless.
+    /// Myria World (Mono) has its own version line and its own realm, which gates its clients itself:
+    /// a login that says <see cref="ClientHeader"/>: mono is never refused here (MONO-013).
     /// Keep identical in behaviour to Myria.Server.Realm's Services/ClientVersionGate.cs.
     /// </summary>
     public static class ClientVersionGate
     {
         public const string Header = "X-Myria-Client-Version";
+        /// <summary>Which game sends the request; "mono" for Myria World, absent for the classic game.</summary>
+        public const string ClientHeader = "X-Myria-Client";
+        public const string MonoClient = "mono";
 
         public static Version? Required(string? configured, string? installedMarker) =>
             Parse(configured) ?? Parse(installedMarker);
@@ -35,10 +40,12 @@ namespace Myria.Server.Auth.Services
             userAgent is not null && userAgent.StartsWith("Mozilla/", StringComparison.Ordinal);
 
         /// <summary>Whether this request is a game login that must be refused.</summary>
-        public static bool Refuses(string method, PathString path, string? clientVersion, string? userAgent, Version required)
+        public static bool Refuses(string method, PathString path, string? clientVersion, string? userAgent, Version required,
+            string? client = null)
         {
             if (!HttpMethods.IsPost(method) || !path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase))
                 return false;
+            if (string.Equals(client?.Trim(), MonoClient, StringComparison.OrdinalIgnoreCase)) return false;   // Mono realm gates itself
             if (clientVersion is null && IsBrowser(userAgent)) return false;   // website account page
             return IsOutdated(clientVersion, required);
         }
@@ -54,7 +61,8 @@ namespace Myria.Server.Auth.Services
             {
                 if (Refuses(ctx.Request.Method, ctx.Request.Path,
                         ctx.Request.Headers[Header].FirstOrDefault(),
-                        ctx.Request.Headers.UserAgent.FirstOrDefault(), required))
+                        ctx.Request.Headers.UserAgent.FirstOrDefault(), required,
+                        ctx.Request.Headers[ClientHeader].FirstOrDefault()))
                 {
                     ctx.Response.StatusCode = StatusCodes.Status426UpgradeRequired;
                     ctx.Response.ContentType = "text/plain; charset=utf-8";
